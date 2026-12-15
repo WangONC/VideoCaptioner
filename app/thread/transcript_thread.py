@@ -2,6 +2,7 @@ import datetime
 import os
 import tempfile
 from pathlib import Path
+from threading import Event
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
@@ -25,6 +26,7 @@ class TranscriptThread(QThread):
     def __init__(self, task: TranscribeTask):
         super().__init__()
         self.task = task
+        self._cancelled = Event()
         # 初始化服务管理器
         db_manager = DatabaseManager(CACHE_PATH)
         self.service_manager = ServiceUsageManager(db_manager)
@@ -32,6 +34,8 @@ class TranscriptThread(QThread):
     def run(self):
         temp_file = None
         try:
+            if self._cancelled.is_set():
+                return
             logger.info(f"\n===========转录任务开始===========")
             logger.info(f"时间：{datetime.datetime.now()}")
 
@@ -68,7 +72,7 @@ class TranscriptThread(QThread):
                     if subtitle_dir.exists()
                     else []
                 )
-                if downloaded_subtitles:
+                if downloaded_subtitles and not self._cancelled.is_set():
                     subtitle_file = downloaded_subtitles[0]
                     self.task.output_path = str(
                         subtitle_file
@@ -80,6 +84,8 @@ class TranscriptThread(QThread):
                     self.finished.emit(self.task)
                     return
 
+            if self._cancelled.is_set():
+                return
             self.progress.emit(5, self.tr("转换音频中"))
             logger.info(f"开始转换音频")
 
@@ -90,6 +96,8 @@ class TranscriptThread(QThread):
             )
             temp_file.close()
             is_success = video2audio(str(video_path), output=temp_file.name)
+            if self._cancelled.is_set():
+                return
             if not is_success:
                 logger.error("音频转换失败")
                 raise RuntimeError(self.tr("音频转换失败"))
@@ -111,6 +119,9 @@ class TranscriptThread(QThread):
             ]:
                 self.service_manager.increment_usage("asr", self.MAX_DAILY_ASR_CALLS)
 
+            if self._cancelled.is_set():
+                return
+
             # 保存字幕文件
             output_path = Path(self.task.output_path)
             output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,6 +131,8 @@ class TranscriptThread(QThread):
             self.progress.emit(100, self.tr("转录完成"))
             self.finished.emit(self.task)
         except Exception as e:
+            if self._cancelled.is_set():
+                return
             logger.exception("转录过程中发生错误: %s", str(e))
             self.error.emit(str(e))
             self.progress.emit(100, self.tr("转录失败"))
@@ -131,6 +144,11 @@ class TranscriptThread(QThread):
                 except Exception as e:
                     logger.warning(f"清理临时文件失败: {e}")
 
+    def stop(self):
+        self._cancelled.set()
+
     def progress_callback(self, value, message):
+        if self._cancelled.is_set():
+            return
         progress = min(20 + (value * 0.8), 100)
         self.progress.emit(int(progress), message)

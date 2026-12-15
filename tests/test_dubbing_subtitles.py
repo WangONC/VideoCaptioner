@@ -26,7 +26,7 @@ class SubtitleImportTests(unittest.TestCase):
         self.temp.cleanup()
     def write(self, ext, text):
         path = self.root / ('source.' + ext)
-        path.write_text(text, encoding='utf-8')
+        path.write_bytes(text.encode('utf-8'))
         return path
     def test_three_formats_keep_timing_and_every_text_line(self):
         for ext, text in [('srt', SRT), ('vtt', VTT), ('ass', ASS)]:
@@ -47,6 +47,22 @@ class SubtitleImportTests(unittest.TestCase):
         default = ASRData.from_vtt('WEBVTT\n\n00:00:00.100 --> 00:00:01.000\n你好\n')
         self.assertEqual(len(default), 1)
         self.assertEqual(len(ASRData.from_vtt('WEBVTT\n\nNOTE\n00:00:00.000 --> 00:00:01.000\nnot a cue\n')), 0)
+    def test_vtt_consecutive_blank_lines_preserve_cue_identifiers_and_text(self):
+        text = (
+            'WEBVTT\n\n\nfirst\n00:00.100 --> 00:01.000\n'
+            '\u4f60\u597d\n\u7b2c\u4e8c\u884c\n\n \t\n\nsecond\n'
+            '00:01.200 --> 00:02.000\n\u518d\u89c1\n'
+        )
+        for newline in ('\n', '\r\n'):
+            with self.subTest(newline=newline):
+                path = self.write('vtt', text.replace('\n', newline))
+                canonical = normalized_subtitles(path)
+                first, second = ASRData.from_srt(canonical)
+                self.assertEqual((first.start_time, first.end_time), (100, 1000))
+                self.assertEqual((second.start_time, second.end_time), (1200, 2000))
+                self.assertIn('\u7b2c\u4e8c\u884c', canonical)
+                self.assertEqual(second.text, '\u518d\u89c1')
+
     def test_ass_reordered_fields_commas_linebreaks_bilingual_events(self):
         text = '[Events]\nFormat: Start, End, Style, Text\nDialogue: 0:00:00.00,0:00:01.00,Secondary,Hello, world\nDialogue: 0:00:00.00,0:00:01.00,Default,{\\i1}你好\\h世界\\N再见\n'
         cue, = parse_srt(normalized_subtitles(self.write('ass', text)))

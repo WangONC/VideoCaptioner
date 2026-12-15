@@ -9,11 +9,11 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import wave
 
 from PyQt5.QtWidgets import QApplication, QWidget
-from PyQt5.QtCore import QCoreApplication, QEvent
+from PyQt5.QtCore import QCoreApplication, QEvent, QThread, pyqtSignal
 from types import SimpleNamespace
 from PyQt5.QtTest import QTest
 from app.core.dubbing.execution import build_request, execute_request, backend_choices
@@ -21,7 +21,9 @@ from app.core.dubbing.pipeline import DubbingError, CancelledError
 from app.core.dubbing.settings import normalized
 from app.thread.dubbing_thread import DubbingThread
 from app.thread.batch_process_thread import BatchProcessThread, BatchTask
-from app.core.entities import BatchTaskType, BatchTaskStatus
+from app.core.entities import (
+    BatchTaskType, BatchTaskStatus, TranscribeConfig, TranscribeTask,
+)
 from test_dubbing_core import SRT, FakeProvider, tone
 
 APP = QApplication.instance() or QApplication([])
@@ -297,6 +299,108 @@ class BatchLifecycleTests(unittest.TestCase):
         self.worker._on_finished_wrapper(old)
         self.assertEqual((progress, errors, done), ([], [], []))
         self.assertEqual(new.status, BatchTaskStatus.WAITING)
+
+    def test_cancelled_trans_split_callback_cannot_start_subtitle_or_restore_task(self):
+        cancelled = BatchTask('/same.mp4', BatchTaskType.TRANS_SPLIT)
+        cancelled.status = BatchTaskStatus.RUNNING
+        self.worker.current_tasks[cancelled.file_path] = cancelled
+        self.worker.stop_task(cancelled.file_path)
+
+        retry = BatchTask(cancelled.file_path, BatchTaskType.TRANS_SPLIT)
+        with patch.object(self.worker, 'start'):
+            self.worker.add_task(retry)
+        self.assertIs(self.worker.current_tasks[retry.file_path], retry)
+
+        progress = []
+        self.worker.task_progress.connect(lambda *args: progress.append(args))
+        with (
+            patch.object(self.worker.factory, 'create_subtitle_split_task') as create_split,
+            patch('app.thread.batch_process_thread.SubtitleThread') as split_thread,
+        ):
+            self.worker._on_trans_split_finished_wrapper(
+                cancelled, TranscribeTask(output_path='/old.srt')
+            )
+            self.worker._on_trans_sub_progress_wrapper(cancelled, 100, 'stale')
+        create_split.assert_not_called()
+        split_thread.assert_not_called()
+        self.assertIs(self.worker.current_tasks[retry.file_path], retry)
+        self.assertEqual(retry.status, BatchTaskStatus.WAITING)
+        self.assertEqual(progress, [])
+
+    def test_cancelled_transcription_discards_result_and_retry_completes(self):
+        entered = threading.Event()
+        release = threading.Event()
+        discarded = Mock()
+        completed_asr = Mock()
+        completed = []
+
+        class SplitThread(QThread):
+            progress = pyqtSignal(int, str)
+            error = pyqtSignal(str)
+            finished = pyqtSignal(str, str)
+
+            def __init__(self, task):
+                super().__init__()
+                self.task = task
+
+            def run(self):
+                completed.append(self.task.output_path)
+                self.finished.emit(self.task.video_path, self.task.output_path)
+
+        with tempfile.TemporaryDirectory() as folder:
+            video = Path(folder) / 'course.mp4'
+            video.touch()
+            first = BatchTask(str(video), BatchTaskType.TRANS_SPLIT)
+            retry = BatchTask(str(video), BatchTaskType.TRANS_SPLIT)
+
+            def transcribe(*args, **kwargs):
+                if not entered.is_set():
+                    entered.set()
+                    if not release.wait(5):
+                        raise AssertionError('Test did not release the cancelled transcription')
+                    return discarded
+                return completed_asr
+
+            def create_transcribe_task(file_path, need_next_task):
+                return TranscribeTask(
+                    file_path=file_path, output_path=str(video.with_suffix('.srt')),
+                    need_next_task=need_next_task, transcribe_config=TranscribeConfig()
+                )
+
+            with (
+                patch.object(self.worker.factory, 'create_transcribe_task', side_effect=create_transcribe_task),
+                patch.object(self.worker.factory, 'create_subtitle_split_task', return_value=SimpleNamespace(
+                    video_path=str(video)
+                )) as create_split,
+                patch('app.thread.batch_process_thread.SubtitleThread', SplitThread),
+                patch('app.thread.transcript_thread.video2audio', return_value=True),
+                patch('app.thread.transcript_thread.transcribe', side_effect=transcribe) as run_asr,
+            ):
+                try:
+                    self.worker.add_task(first)
+                    deadline = time.monotonic() + 5
+                    while not entered.is_set() and time.monotonic() < deadline:
+                        QTest.qWait(20)
+                    self.assertTrue(entered.is_set())
+                    self.worker.stop_task(first.file_path)
+                    self.worker.add_task(retry)
+                    self.assertIs(self.worker.current_tasks[retry.file_path], retry)
+                    QTest.qWait(250)
+                    self.assertEqual(run_asr.call_count, 1)
+                    release.set()
+                    deadline = time.monotonic() + 5
+                    while retry.status != BatchTaskStatus.COMPLETED and time.monotonic() < deadline:
+                        QTest.qWait(20)
+                    self.assertEqual(retry.status, BatchTaskStatus.COMPLETED)
+                    self.assertEqual(run_asr.call_count, 2)
+                    discarded.to_srt.assert_not_called()
+                    completed_asr.to_srt.assert_called_once()
+                    create_split.assert_called_once()
+                    self.assertEqual(len(completed), 1)
+                finally:
+                    release.set()
+                    self.worker.stop_all()
+                    APP.processEvents()
 
     def test_real_batch_workers_cancel_then_continue_without_stale_completion(self):
         from app.core.dubbing.execution import DubbingRequest

@@ -60,8 +60,10 @@ def read_cues(content, suffix):
     else:
         if suffix == '.vtt' and not re.match(r'WEBVTT(?:[ \t\n]|$)', content):
             raise ValueError('VTT 字幕缺少 WEBVTT 标头')
-        for block in re.split(r'\n[ \t]*\n', content.strip()):
+        for block in re.split(r'\n(?:[ \t]*\n)+', content.strip()):
             lines = block.splitlines()
+            if not lines:
+                continue
             if suffix == '.vtt' and re.match(r'^(WEBVTT|NOTE|STYLE|REGION)(?:[ \t]|$)', lines[0]):
                 if any('-->' in line for line in lines):
                     raise ValueError('VTT 标头与字幕之间缺少空行')
